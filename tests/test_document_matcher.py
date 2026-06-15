@@ -30,6 +30,8 @@ from procurement_ai.chain_builder.document_matcher import (
     find_matching_purchase_receipt,
 )
 
+MOD = "procurement_ai.chain_builder.document_matcher"
+
 SETTINGS = {"default_company": "Test Company"}
 EXTRACTED_DATA = {
     "order_reference": "PO-2024-001",
@@ -104,28 +106,74 @@ class TestMatchPrByPurchaseOrder:
     def setup_method(self):
         _reset()
 
-    def test_linked_pr_found(self):
+    @patch(MOD + "._doc_item_codes")
+    @patch(MOD + "._resolve_extracted_codes")
+    def test_linked_pr_found(self, mock_codes, mock_doc_codes):
+        """Linked PR whose items match the document is reused."""
+        mock_codes.return_value = {"BOLT-M8", "NUT-M8"}
+        mock_doc_codes.return_value = {"BOLT-M8", "NUT-M8"}
         frappe_mock.get_all.side_effect = [
             [{"parent": "PR-001"}],  # Purchase Receipt Item query
             [],  # _build_item_links_from_doc
         ]
         frappe_mock.db.get_value.return_value = 1  # docstatus (not cancelled)
-        result = _match_pr_by_purchase_order("PO-001")
+        result = _match_pr_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
         assert result.found is True
         assert result.match_confidence == 0.95
         assert result.match_method == "pr_linked_to_po"
 
+    @patch(MOD + "._doc_item_codes")
+    @patch(MOD + "._resolve_extracted_codes")
+    def test_linked_pr_skipped_when_items_differ(self, mock_codes, mock_doc_codes):
+        """Partial delivery: a PR on the same PO with different items is NOT
+        reused — the bug that merged invoice 2 into invoice 1's receipt."""
+        mock_codes.return_value = {"WIDGET-X", "WIDGET-Y"}
+        mock_doc_codes.return_value = {"BOLT-M8", "NUT-M8"}  # disjoint
+        frappe_mock.get_all.return_value = [{"parent": "PR-001"}]
+        frappe_mock.db.get_value.return_value = 1
+        result = _match_pr_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
+        assert result.found is False
+
+    @patch(MOD + "._doc_item_codes")
+    @patch(MOD + "._resolve_extracted_codes")
+    def test_best_overlapping_pr_chosen(self, mock_codes, mock_doc_codes):
+        """With several PRs on the PO, the one matching the items wins."""
+        mock_codes.return_value = {"BOLT-M8", "NUT-M8"}
+        # PR-001 carries other items, PR-002 carries this delivery's items
+        mock_doc_codes.side_effect = lambda _ct, name: (
+            {"WIDGET-X"} if name == "PR-001" else {"BOLT-M8", "NUT-M8"}
+        )
+        frappe_mock.get_all.side_effect = [
+            [{"parent": "PR-001"}, {"parent": "PR-002"}],  # PR Item query
+            [],  # _build_item_links_from_doc
+        ]
+        frappe_mock.db.get_value.return_value = 1
+        result = _match_pr_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
+        assert result.found is True
+        assert result.doc_name == "PR-002"
+
     def test_no_linked_pr(self):
         frappe_mock.get_all.side_effect = None
         frappe_mock.get_all.return_value = []
-        result = _match_pr_by_purchase_order("PO-001")
+        result = _match_pr_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
         assert result.found is False
 
-    def test_cancelled_pr_rejected(self):
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8"})
+    def test_cancelled_pr_rejected(self, _mock_codes):
         frappe_mock.get_all.side_effect = None
         frappe_mock.get_all.return_value = [{"parent": "PR-001"}]
         frappe_mock.db.get_value.return_value = 2  # cancelled
-        result = _match_pr_by_purchase_order("PO-001")
+        result = _match_pr_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
         assert result.found is False
 
 
@@ -163,21 +211,43 @@ class TestMatchPiByPurchaseOrder:
     def setup_method(self):
         _reset()
 
-    def test_linked_pi_found(self):
+    @patch(MOD + "._doc_item_codes")
+    @patch(MOD + "._resolve_extracted_codes")
+    def test_linked_pi_found(self, mock_codes, mock_doc_codes):
+        mock_codes.return_value = {"BOLT-M8", "NUT-M8"}
+        mock_doc_codes.return_value = {"BOLT-M8", "NUT-M8"}
         frappe_mock.get_all.side_effect = [
             [{"parent": "PINV-001"}],  # PI Item query
             [],  # _build_item_links_from_doc
         ]
         frappe_mock.db.get_value.return_value = 0  # docstatus
-        result = _match_pi_by_purchase_order("PO-001")
+        result = _match_pi_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
         assert result.found is True
         assert result.match_confidence == 0.90
         assert result.match_method == "pi_linked_to_po"
 
+    @patch(MOD + "._doc_item_codes")
+    @patch(MOD + "._resolve_extracted_codes")
+    def test_linked_pi_skipped_when_items_differ(self, mock_codes, mock_doc_codes):
+        """Partial invoice: a PI on the same PO with different items is NOT
+        reused — the bug that pointed invoice 2 at invoice 1's invoice."""
+        mock_codes.return_value = {"WIDGET-X", "WIDGET-Y"}
+        mock_doc_codes.return_value = {"BOLT-M8", "NUT-M8"}  # disjoint
+        frappe_mock.get_all.return_value = [{"parent": "PINV-001"}]
+        frappe_mock.db.get_value.return_value = 0
+        result = _match_pi_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
+        assert result.found is False
+
     def test_no_linked_pi(self):
         frappe_mock.get_all.side_effect = None
         frappe_mock.get_all.return_value = []
-        result = _match_pi_by_purchase_order("PO-001")
+        result = _match_pi_by_purchase_order(
+            "PO-001", EXTRACTED_DATA, SETTINGS, "ACME GmbH"
+        )
         assert result.found is False
 
 
@@ -294,7 +364,9 @@ class TestFindMatchingPurchaseReceipt:
     def setup_method(self):
         _reset()
 
-    def test_priority1_linked_to_po(self):
+    @patch(MOD + "._doc_item_codes", return_value={"BOLT-M8", "NUT-M8"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_priority1_linked_to_po(self, _mock_codes, _mock_doc_codes):
         frappe_mock.get_all.side_effect = [
             [{"parent": "PR-001"}],  # PR Item query
             [],  # _build_item_links_from_doc
@@ -333,11 +405,14 @@ class TestFindMatchingPurchaseInvoice:
         assert result.found is True
         assert result.match_method == "bill_no"
 
-    def test_priority2_linked_to_po(self):
-        """bill_no returns None, then PO link found."""
+    @patch(MOD + "._doc_item_codes", return_value={"BOLT-M8", "NUT-M8"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_priority2_linked_to_po(self, _mock_codes, _mock_doc_codes):
+        """bill_no returns None, then PO link found (items match)."""
         frappe_mock.db.get_value.side_effect = [
             None,  # _match_pi_by_bill_no
-            0,     # docstatus for linked PI
+            0,     # docstatus filter inside the candidate loop
+            0,     # docstatus for the chosen PI
         ]
         frappe_mock.get_all.side_effect = [
             [{"parent": "PINV-002"}],  # PI Item query

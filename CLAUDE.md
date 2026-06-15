@@ -119,15 +119,17 @@ The chain builder uses "find before create" logic. For each document type, it fi
 
 | Priority | Method | Confidence | Description |
 |---|---|---|---|
-| 1 | `pr_linked_to_po` | 0.95 | PR Item has `purchase_order` linking to matched PO |
+| 1 | `pr_linked_to_po` | 0.95 | A PR Item links to the matched PO **and** that PR's items overlap the document (Jaccard ≥ 0.7) |
 | 2 | `pr_items_supplier_date` | 0.65–0.85 | Supplier + item overlap + date proximity |
+
+> **Partial deliveries**: a PO delivered/invoiced in parts has several PRs/PIs, each covering different items. The PO-link matchers (`_match_pr_by_purchase_order` / `_match_pi_by_purchase_order`) scan **all** linked PRs/PIs and reuse one only when its line items overlap the extracted document by Jaccard ≥ 0.7 (`_LINKED_DOC_MIN_OVERLAP`); otherwise they return no match so a **new** PR/PI is created against the same shared PO. Without this gate, invoice 2 of a 3-invoice order got merged into invoice 1's receipt/invoice (wrong amounts).
 
 **Purchase Invoice matching** (`find_matching_purchase_invoice`):
 
 | Priority | Method | Confidence | Description |
 |---|---|---|---|
 | 1 | `bill_no` | 1.00 | `document_number` matches PI `bill_no` + same supplier |
-| 2 | `pi_linked_to_po` | 0.90 | PI Item has `purchase_order` linking to matched PO |
+| 2 | `pi_linked_to_po` | 0.90 | A PI Item links to the matched PO **and** that PI's items overlap the document (Jaccard ≥ 0.7) |
 | 3 | `pi_amount_date` | 0.60–0.80 | Supplier + total amount (±5%) + date proximity |
 
 **Ambiguity check**: For fuzzy matches (priority 3), if top-2 candidates are within 0.10 confidence, no match is returned (too ambiguous).
