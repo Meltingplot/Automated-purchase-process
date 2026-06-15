@@ -1006,12 +1006,30 @@ function _sync_shipping_rows_to_field(wrapper) {
         return false;
     }
 
-    var sum = 0;
-    rows.forEach(function (r) { sum += r.total; });
-    $field.val(Math.round(sum * 100) / 100);
+    var ship_sum = 0;
+    rows.forEach(function (r) { ship_sum += r.total; });
+    $field.val(Math.round(ship_sum * 100) / 100);
     $ship_label.text(__("Shipping Cost") + " (" + __("from item row") + "):");
-    $sub_label.text(__("Subtotal") + " (" + __("incl. shipping") + "):");
     $field.attr("title", __("Linked to the shipping item row — booked once, not twice"));
+
+    // Mark the subtotal "(incl. shipping)" only when it numerically contains
+    // the shipping. German invoices commonly quote the subtotal goods-only
+    // with shipping on a separate line — then it is NOT included and the
+    // plain "Subtotal" label is the correct one.
+    var all = 0;
+    wrapper.find(".qty-uom-cell").each(function () {
+        all += parseFloat($(this).data("line-total")) || 0;
+    });
+    var goods = all - ship_sum;
+    var subtotal = parseFloat(
+        wrapper.find('.review-field[data-field="subtotal"]').val()
+    );
+    var incl = !isNaN(subtotal)
+        && Math.abs(subtotal - (goods + ship_sum)) <= 0.02
+        && Math.abs(subtotal - goods) > 0.02;
+    $sub_label.text(
+        __("Subtotal") + (incl ? " (" + __("incl. shipping") + ")" : "") + ":"
+    );
     return true;
 }
 
@@ -1100,27 +1118,45 @@ function _update_totals_check(wrapper) {
     if (!$check.length) return;
 
     var cur = _review_currency(wrapper);
-    var sum = 0;
+
+    // Sum every item line, and separately the shipping rows, so the checks
+    // work whether the subtotal is quoted goods-only or goods+shipping.
+    var all = 0;
     wrapper.find(".qty-uom-cell").each(function () {
-        sum += parseFloat($(this).data("line-total")) || 0;
+        all += parseFloat($(this).data("line-total")) || 0;
     });
+    var ship_rows_sum = 0;
+    _get_shipping_rows(wrapper).forEach(function (r) { ship_rows_sum += r.total; });
+    var goods = all - ship_rows_sum;
 
     var read = function (key) {
         var v = wrapper.find('.review-field[data-field="' + key + '"]').val();
         return v === "" || v === undefined || v === null ? null : parseFloat(v);
     };
-    var shipping_in_items = _sync_shipping_rows_to_field(wrapper);
+    // Mirror shipping rows into the Shipping Cost field + keep labels accurate.
+    _sync_shipping_rows_to_field(wrapper);
 
     var subtotal = read("subtotal");
     var tax = read("tax_amount");
     var shipping = read("shipping_cost");
     var total = read("total_amount");
+    var ship = shipping || 0;
+
+    // The subtotal may be quoted goods-only (shipping on a separate line) or
+    // already include shipping. Compare against whichever value it matches, so
+    // a shipping row does not show as a phantom "differs from Subtotal".
+    var compare_sum = all;
+    if (subtotal !== null
+        && Math.abs(goods - subtotal) <= 0.01
+        && Math.abs(all - subtotal) > 0.01) {
+        compare_sum = goods;
+    }
 
     var parts = [
-        '<span class="text-muted">' + __("Items sum") + ': ' + format_currency(sum, cur) + '</span>',
+        '<span class="text-muted">' + __("Items sum") + ': ' + format_currency(compare_sum, cur) + '</span>',
     ];
     if (subtotal !== null) {
-        var d1 = sum - subtotal;
+        var d1 = compare_sum - subtotal;
         if (Math.abs(d1) > 0.01) {
             parts.push(
                 '<span class="review-warning-text">' +
@@ -1131,10 +1167,14 @@ function _update_totals_check(wrapper) {
         }
     }
     if (total !== null) {
-        var base = subtotal !== null ? subtotal : sum;
-        // Shipping carried by an item row is already inside the items sum /
-        // subtotal — adding the shipping field again would double-count it.
-        var ship_add = shipping_in_items ? 0 : (shipping || 0);
+        var base = subtotal !== null ? subtotal : goods;
+        // Add the shipping field only when the subtotal does NOT already
+        // contain it (subtotal ≈ goods + shipping) — otherwise it is
+        // double-counted, which is exactly the false "-shipping" delta.
+        var subtotal_incl_ship = subtotal !== null && ship > 0.01
+            && Math.abs(subtotal - (goods + ship)) <= 0.02
+            && Math.abs(subtotal - goods) > 0.02;
+        var ship_add = subtotal_incl_ship ? 0 : ship;
         var net_total = base + (tax || 0) + ship_add;
         var net_ok = Math.abs(net_total - total) <= 0.02;
         // Gross-style: tax is contained in the lines, so the total is just
