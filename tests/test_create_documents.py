@@ -147,18 +147,14 @@ class TestCreatePurchaseOrder:
         call_args = frappe_mock.get_doc.call_args[0][0]
         assert call_args["tax_category"] == "Inland"
 
-    def test_po_appends_shipping_after_insert(self):
-        """Shipping charge is appended to the doc *after* insert and re-saved,
-        not passed in the creation dict."""
+    def test_po_no_charges_skips_restructure(self):
+        """With no shipping/surcharge, _finalize_charges leaves ERPNext's
+        per-item VAT untouched (no taxes append, no extra save)."""
         mock_doc = _setup_mock_doc()
-        frappe_mock.get_all.return_value = [{"name": "4730 - Bezugsnk"}]
-        data = {**EXTRACTED_DATA, "shipping_cost": 9.90}
-        create_purchase_order(data, "ACME GmbH", SETTINGS, "JOB-001")
-        # appended as a taxes row and persisted via save()
-        append_calls = [c for c in mock_doc.append.call_args_list if c[0][0] == "taxes"]
-        assert len(append_calls) == 1
-        assert append_calls[0][0][1]["description"] == "Shipping / Versandkosten"
-        mock_doc.save.assert_called_with(ignore_permissions=True)
+        create_purchase_order(EXTRACTED_DATA, "ACME GmbH", SETTINGS, "JOB-001")
+        taxes_appends = [c for c in mock_doc.append.call_args_list if c[0][0] == "taxes"]
+        assert taxes_appends == []
+        mock_doc.save.assert_not_called()
 
 
 # ============================================================

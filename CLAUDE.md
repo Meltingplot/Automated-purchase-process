@@ -189,7 +189,15 @@ German UOM aliases from LLM output are mapped to ERPNext standard UOMs (`_resolv
 
 > **Why not pre-build the taxes table?** `set_taxes_and_charges` early-returns if `taxes` is already populated, so pre-filling VAT rows (the old `_build_taxes`) blocked ERPNext's per-item computation and left `rate=0` with no tax. The fix: leave `taxes` empty at insert, then append our charge rows afterwards (see below).
 
-Shipping (Versandkosten) and surcharge (Mindermengenaufschlag) are **Bezugsnebenkosten** added by `_build_charge_rows()` as `charge_type="Actual"`, `category="Valuation and Total"` rows so they hit stock valuation (landed cost), not just the total. `_finalize_charges()` appends them to the doc **after `insert()`** and calls `save()` to recompute — appending before insert would block ERPNext's VAT auto-population. They are not VAT'd (Item Tax Templates only apply to item rows); add an explicit tax row if shipping must carry VAT.
+Shipping (Versandkosten) and surcharge (Mindermengenaufschlag) are **Bezugsnebenkosten** built by `_build_charge_rows()` as `charge_type="Actual"`, `category="Valuation and Total"` rows so they hit stock valuation (landed cost), not just the total.
+
+`_finalize_charges()` runs **after `insert()`** (so ERPNext's per-item VAT auto-population isn't blocked) and, **only when there is a charge**, restructures the taxes table so the charge carries VAT at the Hauptleistung's rate — an ERPNext `Actual` charge has no own tax code, so the only native way to tax it is "charge first + On Previous Row Total":
+
+1. The charge rows are moved to the **front** (rows 1…k).
+2. The **main** VAT row is picked via `_main_vat_index()` = the Item-Tax-Template row with the largest `tax_amount` (with mixed 7%/19% items, the rate whose tax is already higher before shipping).
+3. That **one** row is converted in place: `charge_type` `On Net Total` → `On Previous Row Total`, `rate` 0 → the real rate (`_rate_for_account()` reads `item_tax_rate`), `row_id` → last charge row, `set_by_item_tax_template` → 0. No second row is added (otherwise the print format would show two rows for the same rate). All other VAT rows stay item-tax-template-driven.
+
+Then `save()` recomputes. ERPNext's `_get_tax_rate()` (taxes_and_totals.py) resolves the rate **per item** from `item_tax_rate` for *every* charge type — including `On Previous Row Total` — so with mixed 7%/19% items each item (and its proportional shipping share) is taxed at *its own* rate, **as long as it carries the main account in its Item Tax Template** (even at 0%). The row's explicit `rate` is only the UI-displayed value and the fallback for items that omit the main account. `_warn_items_missing_account()` logs a warning for exactly that misconfiguration (an item whose Item Tax Template lacks the main account would otherwise fall back to the row rate).
 
 ### LLM Amount Convention
 
