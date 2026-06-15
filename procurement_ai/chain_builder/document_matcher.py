@@ -553,7 +553,7 @@ def find_matching_purchase_invoice(
             return match
 
     # Priority 3: Supplier + total + date
-    match = _match_pi_by_amount_and_date(supplier, extracted_data)
+    match = _match_pi_by_amount_and_date(supplier, extracted_data, settings)
     if match.found:
         return match
 
@@ -655,8 +655,18 @@ def _match_pi_by_purchase_order(
 def _match_pi_by_amount_and_date(
     supplier: str,
     extracted_data: dict,
+    settings: dict,
 ) -> DocumentMatch:
-    """Priority 3: Match by supplier + total amount + date proximity."""
+    """Priority 3: Match by supplier + total amount + date proximity.
+
+    Guarded by item overlap. Supplier + amount-within-5% + nearby date is far
+    too loose on its own: an *unrelated* invoice from the same supplier whose
+    total happens to fall within 5% (and within the 90-day window) would be
+    pulled in. A candidate is therefore only accepted when its line items also
+    overlap the document (Jaccard >= threshold). If no extracted item resolves
+    to an existing code we cannot verify identity, so we return no match and a
+    new invoice is created rather than risking a merge into a foreign one.
+    """
     if not supplier:
         return DocumentMatch(found=False)
 
@@ -667,6 +677,10 @@ def _match_pi_by_amount_and_date(
     try:
         extracted_total = float(extracted_total)
     except (TypeError, ValueError):
+        return DocumentMatch(found=False)
+
+    extracted_codes = _resolve_extracted_codes(extracted_data, settings, supplier)
+    if not extracted_codes:
         return DocumentMatch(found=False)
 
     doc_date_str = extracted_data.get("document_date")
@@ -708,6 +722,14 @@ def _match_pi_by_amount_and_date(
 
         # Amount must be within 5%
         if not (0.95 <= ratio <= 1.05):
+            continue
+
+        # Items must overlap — a different invoice from the same supplier with
+        # a coincidentally similar total carries different items.
+        overlap = _item_overlap(
+            extracted_codes, _doc_item_codes("Purchase Invoice Item", cand.name)
+        )
+        if overlap < _LINKED_DOC_MIN_OVERLAP:
             continue
 
         confidence = 0.60

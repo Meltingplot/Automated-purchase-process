@@ -130,7 +130,7 @@ The chain builder uses "find before create" logic. For each document type, it fi
 |---|---|---|---|
 | 1 | `bill_no` | 1.00 | `document_number` matches PI `bill_no` + same supplier |
 | 2 | `pi_linked_to_po` | 0.90 | A PI Item links to the matched PO **and** that PI's items overlap the document (Jaccard ≥ 0.7) |
-| 3 | `pi_amount_date` | 0.60–0.80 | Supplier + total amount (±5%) + date proximity |
+| 3 | `pi_amount_date` | 0.60–0.80 | Supplier + total amount (±5%) + date proximity (±90 days), **gated by item overlap** (Jaccard ≥ 0.7) — without it, an unrelated invoice from the same supplier with a coincidentally similar total/date got pulled in. Returns no match when no extracted item resolves to an existing code (identity unverifiable). |
 
 **Ambiguity check**: For fuzzy matches (priority 3), if top-2 candidates are within 0.10 confidence, no match is returned (too ambiguous).
 
