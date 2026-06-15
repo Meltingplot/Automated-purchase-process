@@ -54,7 +54,7 @@ When `require_document_review` is enabled in Settings (default: on), the pipelin
 
 - **Header fields** — editable inputs for all extracted fields (supplier, dates, amounts, etc.) with per-field confidence badges (N/M agreement across LLM providers). `document_type` is an editable Select — it determines which documents get created; `run_chain_from_review()` prefers it over the original classification (via `_resolve_detected_type`).
 - **Items table** — editable rows for each line item (incl. per-item Tax % and Type stock/service), with a "Map to Item" Link control to manually select an existing ERPNext Item (bypasses `_resolve_item` fuzzy matching). Rows can be **deleted** (× button) and **added** ("+ Add Item"); collection reindexes by DOM order.
-- **Totals plausibility line** — live check: items sum vs. Subtotal, and Subtotal + Tax + Shipping vs. Total.
+- **Totals plausibility line** — live check: items sum vs. Subtotal, and Subtotal + Tax + Shipping vs. Total. Both checks tolerate either subtotal convention — goods-only (shipping on a separate line) or goods+shipping — by comparing against whichever value the Subtotal matches and adding the shipping field only when it is not already inside the Subtotal. (A shipping *item row* is mirrored to the Shipping Cost field; it must not also be counted again.)
 - **Approve & Create Documents** button — saves `reviewed_data` + `item_mapping` JSON, triggers `run_chain_from_review()` background job. Client-side validation blocks approval with a clear message when a date field is empty, a row has no item name, or no rows exist; the server rejects invalid reviewed data with a per-field Pydantic error list. The button is guarded against double-clicks (`frappe.dom.freeze`).
 
 The `item_mapping` parameter flows through `RetrospectiveChainBuilder.build_chain()` into all three chain builders (`_build_items`, `_build_receipt_items`, `_build_invoice_items`). When an item index has a mapped item_code, `_resolve_item()` is skipped entirely for that item.
@@ -130,7 +130,7 @@ The chain builder uses "find before create" logic. For each document type, it fi
 |---|---|---|---|
 | 1 | `bill_no` | 1.00 | `document_number` matches PI `bill_no` + same supplier |
 | 2 | `pi_linked_to_po` | 0.90 | A PI Item links to the matched PO **and** that PI's items overlap the document (Jaccard ≥ 0.7) |
-| 3 | `pi_amount_date` | 0.60–0.80 | Supplier + total amount (±5%) + date proximity |
+| 3 | `pi_amount_date` | 0.60–0.80 | Supplier + total amount (±5%) + date proximity (±90 days), **gated by item overlap** (Jaccard ≥ 0.7) — without it, an unrelated invoice from the same supplier with a coincidentally similar total/date got pulled in. Returns no match when no extracted item resolves to an existing code (identity unverifiable). |
 
 **Ambiguity check**: For fuzzy matches (priority 3), if top-2 candidates are within 0.10 confidence, no match is returned (too ambiguous).
 

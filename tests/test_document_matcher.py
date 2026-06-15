@@ -268,32 +268,58 @@ class TestMatchPiByAmountAndDate:
         c.grand_total = grand_total
         return c
 
-    def test_match_within_5_percent(self):
+    @patch(MOD + "._doc_item_codes", return_value={"BOLT-M8", "NUT-M8"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_match_within_5_percent(self, _codes, _doc_codes):
         frappe_mock.get_all.side_effect = [
             [self._make_candidate("PINV-001", 29.75)],  # candidates
             [],  # _build_item_links_from_doc
         ]
         data = {"total_amount": 29.75, "document_date": "2024-01-15"}
-        result = _match_pi_by_amount_and_date("ACME GmbH", data)
+        result = _match_pi_by_amount_and_date("ACME GmbH", data, SETTINGS)
         assert result.found is True
         assert result.match_method == "pi_amount_date"
 
-    def test_no_match_outside_5_percent(self):
+    @patch(MOD + "._doc_item_codes", return_value={"BOLT-M8", "NUT-M8"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_no_match_outside_5_percent(self, _codes, _doc_codes):
         frappe_mock.get_all.side_effect = None
         frappe_mock.get_all.return_value = [self._make_candidate("PINV-001", 100.00)]
         data = {"total_amount": 29.75, "document_date": "2024-01-15"}
-        result = _match_pi_by_amount_and_date("ACME GmbH", data)
+        result = _match_pi_by_amount_and_date("ACME GmbH", data, SETTINGS)
+        assert result.found is False
+
+    @patch(MOD + "._doc_item_codes", return_value={"WIDGET-X"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_no_match_when_items_differ(self, _codes, _doc_codes):
+        """Amount within 5% but disjoint items → a different invoice from the
+        same supplier, not the same one. Must NOT match."""
+        frappe_mock.get_all.side_effect = None
+        frappe_mock.get_all.return_value = [self._make_candidate("PINV-001", 29.75)]
+        data = {"total_amount": 29.75, "document_date": "2024-01-15"}
+        result = _match_pi_by_amount_and_date("ACME GmbH", data, SETTINGS)
+        assert result.found is False
+
+    @patch(MOD + "._resolve_extracted_codes", return_value=set())
+    def test_no_match_when_items_unresolvable(self, _codes):
+        """No resolvable items → identity cannot be verified → no match."""
+        frappe_mock.get_all.side_effect = None
+        frappe_mock.get_all.return_value = [self._make_candidate("PINV-001", 29.75)]
+        data = {"total_amount": 29.75, "document_date": "2024-01-15"}
+        result = _match_pi_by_amount_and_date("ACME GmbH", data, SETTINGS)
         assert result.found is False
 
     def test_no_supplier(self):
-        result = _match_pi_by_amount_and_date("", {"total_amount": 29.75})
+        result = _match_pi_by_amount_and_date("", {"total_amount": 29.75}, SETTINGS)
         assert result.found is False
 
     def test_no_total_amount(self):
-        result = _match_pi_by_amount_and_date("ACME GmbH", {})
+        result = _match_pi_by_amount_and_date("ACME GmbH", {}, SETTINGS)
         assert result.found is False
 
-    def test_ambiguous_match_rejected(self):
+    @patch(MOD + "._doc_item_codes", return_value={"BOLT-M8", "NUT-M8"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_ambiguous_match_rejected(self, _codes, _doc_codes):
         """Top-2 within 0.10 → no match."""
         frappe_mock.get_all.side_effect = None
         frappe_mock.get_all.return_value = [
@@ -301,7 +327,7 @@ class TestMatchPiByAmountAndDate:
             self._make_candidate("PINV-002", 29.50, "2024-01-15"),
         ]
         data = {"total_amount": 29.75, "document_date": "2024-01-15"}
-        result = _match_pi_by_amount_and_date("ACME GmbH", data)
+        result = _match_pi_by_amount_and_date("ACME GmbH", data, SETTINGS)
         assert result.found is False
 
 
