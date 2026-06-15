@@ -75,6 +75,20 @@ def _item_overlap(extracted_codes: set[str], doc_codes: set[str]) -> float:
     return len(extracted_codes & doc_codes) / len(union) if union else 0.0
 
 
+def _item_coverage(extracted_codes: set[str], doc_codes: set[str]) -> float:
+    """Fraction of the extracted items that appear in the document (0.0 when
+    either set is empty).
+
+    Unlike Jaccard, this is not penalised when the document carries many *more*
+    items than the extracted set — the right question for "is this invoice a
+    part of that order?". A complete PO covering all the invoice's lines scores
+    1.0 even if it also holds lines from other deliveries.
+    """
+    if not extracted_codes or not doc_codes:
+        return 0.0
+    return len(extracted_codes & doc_codes) / len(extracted_codes)
+
+
 # ============================================================
 # Purchase Order matching
 # ============================================================
@@ -105,7 +119,9 @@ def find_matching_purchase_order(
 
     # Priority 2: order_reference matches order_confirmation_no
     if order_ref:
-        match = _match_po_by_confirmation_no(order_ref, supplier)
+        match = _match_po_by_confirmation_no(
+            order_ref, supplier, extracted_data, settings
+        )
         if match.found:
             return match
 
@@ -140,8 +156,24 @@ def _match_po_by_name(order_ref: str) -> DocumentMatch:
     )
 
 
-def _match_po_by_confirmation_no(order_ref: str, supplier: str) -> DocumentMatch:
-    """Priority 2: Match on order_confirmation_no field."""
+def _match_po_by_confirmation_no(
+    order_ref: str,
+    supplier: str,
+    extracted_data: dict,
+    settings: dict,
+) -> DocumentMatch:
+    """Priority 2: Match on order_confirmation_no field, gated by item coverage.
+
+    The same supplier order number (Auftragsnummer) is stamped on *every*
+    retrospective PO built from that order. When one order is delivered and
+    invoiced in parts — each part its own PO carrying different items — a bare
+    confirmation-no match would merge a later invoice into an earlier part's
+    PO, mislinking rows (the wrong PO row → "Rate must be same as Purchase
+    Order"). So consider all POs sharing the number and reuse one only when its
+    items cover the extracted document; otherwise this is a separate part and a
+    new PO must be created. When no extracted item resolves to an existing code
+    coverage cannot be verified — return no match so a new PO is created.
+    """
     filters = {
         "order_confirmation_no": order_ref,
         "docstatus": ["!=", 2],
@@ -149,23 +181,49 @@ def _match_po_by_confirmation_no(order_ref: str, supplier: str) -> DocumentMatch
     if supplier:
         filters["supplier"] = supplier
 
-    po = frappe.db.get_value(
+    candidates = frappe.get_all(
         "Purchase Order",
-        filters,
-        ["name", "docstatus"],
-        as_dict=True,
+        filters=filters,
+        fields=["name", "docstatus"],
+        limit=20,
     )
-    if not po:
+    if not candidates:
         return DocumentMatch(found=False)
 
-    logger.info(f"PO matched by order_confirmation_no: {po.name}")
-    item_links = _build_item_links_from_doc("Purchase Order", po.name)
+    extracted_codes = _resolve_extracted_codes(extracted_data, settings, supplier)
+    if not extracted_codes:
+        return DocumentMatch(found=False)
+
+    best = None
+    best_cov = 0.0
+    for cand in candidates:
+        cov = _item_coverage(
+            extracted_codes, _doc_item_codes("Purchase Order Item", cand["name"])
+        )
+        if cov > best_cov:
+            best_cov = cov
+            best = cand
+
+    if not best or best_cov < _LINKED_DOC_MIN_OVERLAP:
+        if best:
+            logger.info(
+                f"PO {best['name']} matches order_confirmation_no {order_ref} "
+                f"but item coverage {best_cov:.2f} < {_LINKED_DOC_MIN_OVERLAP} "
+                f"(separate part of the order) — creating a new PO"
+            )
+        return DocumentMatch(found=False)
+
+    logger.info(
+        f"PO matched by order_confirmation_no: {best['name']} "
+        f"(item coverage {best_cov:.2f})"
+    )
+    item_links = _build_item_links_from_doc("Purchase Order", best["name"])
     return DocumentMatch(
         found=True,
-        doc_name=po.name,
+        doc_name=best["name"],
         match_confidence=0.95,
         match_method="po_confirmation_no",
-        is_submitted=po.docstatus == 1,
+        is_submitted=best["docstatus"] == 1,
         item_links=item_links,
     )
 

@@ -84,16 +84,36 @@ class TestMatchPoByConfirmationNo:
     def setup_method(self):
         _reset()
 
-    def test_match(self):
-        frappe_mock.db.get_value.return_value = MagicMock(name="PO-001", docstatus=1)
-        result = _match_po_by_confirmation_no("AB-12345", "ACME GmbH")
+    @patch(MOD + "._doc_item_codes", return_value={"BOLT-M8", "NUT-M8"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_match(self, _codes, _doc_codes):
+        frappe_mock.get_all.side_effect = [
+            [{"name": "PO-001", "docstatus": 1}],  # confirmation_no candidates
+            [],  # _build_item_links_from_doc
+        ]
+        result = _match_po_by_confirmation_no(
+            "AB-12345", "ACME GmbH", EXTRACTED_DATA, SETTINGS
+        )
         assert result.found is True
         assert result.match_confidence == 0.95
         assert result.match_method == "po_confirmation_no"
 
+    @patch(MOD + "._doc_item_codes", return_value={"WIDGET-X"})
+    @patch(MOD + "._resolve_extracted_codes", return_value={"BOLT-M8", "NUT-M8"})
+    def test_no_match_when_items_not_covered(self, _codes, _doc_codes):
+        """Same Auftragsnummer but a different part of the order (disjoint
+        items) → no match, a separate PO is created."""
+        frappe_mock.get_all.return_value = [{"name": "PO-001", "docstatus": 1}]
+        result = _match_po_by_confirmation_no(
+            "AB-12345", "ACME GmbH", EXTRACTED_DATA, SETTINGS
+        )
+        assert result.found is False
+
     def test_no_match(self):
-        frappe_mock.db.get_value.return_value = None
-        result = _match_po_by_confirmation_no("NOPE", "ACME GmbH")
+        frappe_mock.get_all.return_value = []
+        result = _match_po_by_confirmation_no(
+            "NOPE", "ACME GmbH", EXTRACTED_DATA, SETTINGS
+        )
         assert result.found is False
 
 
