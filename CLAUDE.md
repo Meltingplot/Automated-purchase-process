@@ -134,7 +134,7 @@ The chain builder uses "find before create" logic. For each document type, it fi
 
 **Ambiguity check**: For fuzzy matches (priority 3), if top-2 candidates are within 0.10 confidence, no match is returned (too ambiguous).
 
-**Item linking**: When a match is found, `build_item_links()` maps extracted items to existing doc item rows (by item_code, then keyword overlap, then qty+rate). These links populate `purchase_order_item` on PR items and `po_detail`/`pr_detail` on PI items for ERPNext's partial receipt/invoice tracking.
+**Item linking**: For **every** upstream document — whether it was matched or freshly created — `build_chain()` calls `build_item_links()` to map extracted items to that document's item rows (by item_code, then keyword overlap, then qty+rate). The result is keyed by **extracted item index**, which is exactly what the PR/PI builders look up (`po_item_links[idx]`), so it populates `purchase_order_item` on PR items and `po_detail`/`pr_detail` on PI items for ERPNext's partial receipt/invoice tracking. (The `DocumentMatch.item_links` returned by the matchers is keyed by `item_code` and is **not** used for this — the builders need index keys, so `build_chain()` always recomputes via `build_item_links()`.)
 
 **Result flags**: `build_chain()` returns `*_matched` booleans (e.g. `purchase_order_matched: True`), `*_match_method`, and `*_match_confidence` for each document type.
 
