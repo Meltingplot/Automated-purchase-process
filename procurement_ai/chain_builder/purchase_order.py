@@ -4,6 +4,7 @@ Purchase Order creation from extracted data.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -270,19 +271,163 @@ def _build_charge_rows(extracted_data: dict, settings: dict) -> list[dict]:
 
 
 def _finalize_charges(doc, extracted_data: dict, settings: dict) -> None:
-    """Append our shipping/surcharge charge rows to an *already inserted* doc.
+    """Put shipping/surcharge charges first on an *already inserted* doc and
+    make the main VAT row tax them.
 
-    This must run **after** ``insert()``: ERPNext only auto-populates the
-    per-item VAT rows when the taxes table is still empty (``set_taxes_and_
-    charges`` early-returns otherwise).  So we let it add the VAT rows on insert,
-    then append the Bezugsnebenkosten and re-save to recompute the totals.
+    ERPNext has already populated the per-item VAT rows from the Item Tax
+    Templates (we keep that computation intact). But those rows are
+    ``On Net Total`` — they ignore our shipping/surcharge ``Actual`` rows, which
+    carry no tax code of their own (ERPNext ``Actual`` charges are fixed
+    amounts). To levy VAT on the Bezugsnebenkosten at the Hauptleistung's rate
+    we, **only when there is a charge**:
+
+    1. Put the charge rows first (``Actual`` / ``Valuation and Total``).
+    2. Pick the **main** VAT row — the one carrying the largest tax amount (with
+       mixed 7%/19% items, the rate whose tax is already higher before
+       shipping).
+    3. Convert *only that one* row in place from ``On Net Total`` rate 0 to
+       ``On Previous Row Total`` at its real rate (from ``item_tax_rate``),
+       referencing the last charge row — so its base becomes net + charges. No
+       extra row, so the print format never shows two rows for the same rate.
+
+    ERPNext resolves the tax rate **per item** from ``item_tax_rate`` — even for
+    ``On Previous Row Total`` (``_get_tax_rate`` in taxes_and_totals.py). So with
+    mixed 7%/19% items, each item (and its proportional shipping share) is taxed
+    at *its own* rate as long as it carries the main account in its Item Tax
+    Template (even at 0%). The only over-tax case is an item whose Item Tax
+    Template omits the main account — it then falls back to this row's rate; we
+    warn for that.
     """
     charges = _build_charge_rows(extracted_data, settings)
     if not charges:
-        return
+        return  # nothing to restructure — ERPNext's per-item VAT stands
+
+    # 1. Pick the main VAT row (largest |tax_amount|) and its real rate.
+    main_idx = _main_vat_index(doc)
+    main_rate = None
+    if main_idx is not None:
+        main_account = doc.get("taxes")[main_idx].account_head
+        main_rate = _rate_for_account(doc, main_account)
+        _warn_items_missing_account(doc, main_account, main_rate)
+
+    # 2. Snapshot the existing VAT rows, then rebuild with charges first.
+    vat_rows = [_tax_as_dict(t) for t in doc.get("taxes")]
+    doc.set("taxes", [])
     for row in charges:
         doc.append("taxes", row)
+    last_charge_row_id = len(charges)  # 1-based idx of the last Actual charge
+
+    # 3. Re-append VAT rows, converting the main one so it taxes net + charges.
+    for i, row in enumerate(vat_rows):
+        if i == main_idx and main_rate:
+            row["charge_type"] = "On Previous Row Total"
+            row["rate"] = main_rate
+            row["row_id"] = last_charge_row_id
+            row["set_by_item_tax_template"] = 0
+        doc.append("taxes", row)
+
     doc.save(ignore_permissions=True)
+
+
+def _main_vat_index(doc) -> int | None:
+    """Index (in ``doc.taxes``) of the VAT row carrying the largest tax amount.
+
+    With mixed rates this picks the Hauptleistung — the rate whose tax is
+    already higher before shipping is added. Zero-amount rows are ignored.
+    """
+    best_idx = None
+    best_amount = 0.0
+    for i, tax in enumerate(doc.get("taxes")):
+        if (tax.charge_type or "") not in ("On Net Total", "On Previous Row Total"):
+            continue
+        amount = abs(flt(tax.tax_amount))
+        if amount > best_amount:
+            best_amount = amount
+            best_idx = i
+    return best_idx
+
+
+def _warn_items_missing_account(doc, main_account: str, main_rate: float | None) -> None:
+    """Warn for the genuine over-tax case only.
+
+    ERPNext resolves the rate per item from ``item_tax_rate`` (also for
+    'On Previous Row Total'), so an item is taxed at *its own* rate as long as
+    it carries *main_account*. Only an item whose Item Tax Template omits
+    *main_account* falls back to the converted row's rate and would then be
+    taxed at *main_rate*.
+    """
+    if not (main_account and main_rate):
+        return
+    for item in doc.get("items"):
+        rate_map = _load_item_tax_map(item)
+        if rate_map and main_account not in rate_map:
+            logger.warning(
+                "Item %r has an Item Tax Template without account %s — it will "
+                "fall back to the shipping row's rate %.1f%%. Add %s @ 0%% to "
+                "its Item Tax Template to keep it at its own rate.",
+                item.get("item_code") or item.get("item_name"),
+                main_account,
+                main_rate,
+                main_account,
+            )
+
+
+def _load_item_tax_map(item) -> dict:
+    """Parse an item's ``item_tax_rate`` (JSON string or dict) into a dict."""
+    raw = item.get("item_tax_rate")
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _rate_for_account(doc, account_head: str) -> float | None:
+    """Real tax rate for *account_head*, read from the items' ``item_tax_rate``
+    (the JSON map ERPNext fills from the Item Tax Templates)."""
+    if not account_head:
+        return None
+    for item in doc.get("items"):
+        rate_map = _load_item_tax_map(item)
+        if account_head in rate_map:
+            try:
+                return float(rate_map[account_head])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _tax_as_dict(tax) -> dict:
+    """Copy a Purchase Taxes and Charges row as a plain dict for re-appending,
+    dropping Frappe metadata and ERPNext-computed amounts (recomputed on save)."""
+    data = dict(tax.as_dict())
+    for field in (
+        "name",
+        "owner",
+        "creation",
+        "modified",
+        "modified_by",
+        "parent",
+        "parentfield",
+        "parenttype",
+        "idx",
+        "docstatus",
+        "doctype",
+        "__islocal",
+        "__unsaved",
+        "tax_amount",
+        "total",
+        "base_tax_amount",
+        "base_total",
+        "tax_amount_after_discount_amount",
+        "base_tax_amount_after_discount_amount",
+        "item_wise_tax_detail",
+    ):
+        data.pop(field, None)
+    return data
 
 
 def _get_shipping_account(company: str) -> str | None:

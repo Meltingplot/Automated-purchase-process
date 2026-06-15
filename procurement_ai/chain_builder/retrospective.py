@@ -127,7 +127,6 @@ class RetrospectiveChainBuilder:
                 result["purchase_order_matched"] = True
                 result["purchase_order_match_method"] = po_match.match_method
                 result["purchase_order_match_confidence"] = po_match.match_confidence
-                po_item_links = po_match.item_links
                 logger.info(
                     f"Job {job_name}: Matched existing PO {po_match.doc_name} "
                     f"via {po_match.match_method} "
@@ -145,14 +144,20 @@ class RetrospectiveChainBuilder:
                 result["purchase_order"] = po_name
                 result["purchase_order_matched"] = False
                 created_doc_keys.add("purchase_order")
-                # Build item links from the newly created PO
-                po_item_links = build_item_links(
-                    matched_doc=po_name,
-                    matched_doctype="Purchase Order",
-                    extracted_items=extracted_data.get("items", []),
-                    settings=settings,
-                    supplier=supplier,
-                )
+
+            # Map extracted items to the PO's rows, keyed by extracted item
+            # index, so the downstream PR/PI builders can set
+            # purchase_order_item / po_detail. build_item_links works the same
+            # whether the PO was matched or just created; the matcher's own
+            # item_links are keyed by item_code and not usable for the
+            # index-based lookups in the builders.
+            po_item_links = build_item_links(
+                matched_doc=result["purchase_order"],
+                matched_doctype="Purchase Order",
+                extracted_items=extracted_data.get("items", []),
+                settings=settings,
+                supplier=supplier,
+            )
 
         if "Purchase Receipt" in needed:
             pr_match = find_matching_purchase_receipt(
@@ -166,7 +171,6 @@ class RetrospectiveChainBuilder:
                 result["purchase_receipt_matched"] = True
                 result["purchase_receipt_match_method"] = pr_match.match_method
                 result["purchase_receipt_match_confidence"] = pr_match.match_confidence
-                pr_item_links = pr_match.item_links
                 logger.info(
                     f"Job {job_name}: Matched existing PR {pr_match.doc_name} "
                     f"via {pr_match.match_method} "
@@ -186,14 +190,16 @@ class RetrospectiveChainBuilder:
                 result["purchase_receipt"] = pr_name
                 result["purchase_receipt_matched"] = False
                 created_doc_keys.add("purchase_receipt")
-                # Build item links from the newly created PR
-                pr_item_links = build_item_links(
-                    matched_doc=pr_name,
-                    matched_doctype="Purchase Receipt",
-                    extracted_items=extracted_data.get("items", []),
-                    settings=settings,
-                    supplier=supplier,
-                )
+
+            # Map extracted items to the PR's rows (index-keyed) so the PI
+            # builder can set pr_detail — for matched and created PRs alike.
+            pr_item_links = build_item_links(
+                matched_doc=result["purchase_receipt"],
+                matched_doctype="Purchase Receipt",
+                extracted_items=extracted_data.get("items", []),
+                settings=settings,
+                supplier=supplier,
+            )
 
         if "Purchase Invoice" in needed:
             pi_match = find_matching_purchase_invoice(

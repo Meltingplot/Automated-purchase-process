@@ -7,7 +7,7 @@ only sets tax_category/taxes_and_charges and appends shipping/surcharge charges.
 from __future__ import annotations
 
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Provide a fake frappe module so the import works without a Frappe instance.
 _new_mock = MagicMock()
@@ -20,7 +20,48 @@ sys.modules.setdefault("frappe.utils", frappe_mock.utils)
 from procurement_ai.chain_builder.purchase_order import (
     _apply_tax_template,
     _build_charge_rows,
+    _finalize_charges,
+    _main_vat_index,
+    _rate_for_account,
 )
+
+
+# --- lightweight fakes for the post-insert restructure tests ---------------
+
+
+class _FakeRow:
+    """Mimics a Frappe child-table row (attr access + .as_dict/.get)."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def as_dict(self):
+        return dict(self.__dict__)
+
+    def get(self, key, default=None):
+        return self.__dict__.get(key, default)
+
+
+class _FakeDoc:
+    def __init__(self, taxes, items, name="PO-TEST"):
+        self._taxes = list(taxes)
+        self._items = list(items)
+        self.name = name
+        self.saved = False
+
+    def get(self, field):
+        return {"taxes": self._taxes, "items": self._items}.get(field)
+
+    def set(self, field, value):
+        if field == "taxes":
+            self._taxes = value
+
+    def append(self, field, row):
+        if field == "taxes":
+            self._taxes.append(row)
+
+    def save(self, **kw):
+        self.saved = True
 
 
 def _reset_frappe():
@@ -107,6 +148,94 @@ class TestBuildChargeRowsModel:
         assert len(rows) == 2
         for row in rows:
             assert row["category"] == "Valuation and Total"
+
+
+class TestFinalizeCharges:
+    """Post-insert restructure: charges first + main VAT row taxes them."""
+
+    def setup_method(self):
+        _reset_frappe()
+
+    def test_no_charges_leaves_taxes_untouched(self):
+        """No shipping/surcharge → ERPNext's per-item VAT stays as-is."""
+        vat = _FakeRow(charge_type="On Net Total", account_head="1406", rate=0, tax_amount=183.70)
+        doc = _FakeDoc(taxes=[vat], items=[_FakeRow(item_tax_rate={"1406": 19.0})])
+        with patch(
+            "procurement_ai.chain_builder.purchase_order._build_charge_rows",
+            return_value=[],
+        ):
+            _finalize_charges(doc, {"shipping_cost": 0}, {"default_company": "X"})
+        assert doc._taxes == [vat]
+        assert doc.saved is False
+
+    def test_shipping_first_and_main_row_converted(self):
+        """Shipping goes to row 1; the main VAT row becomes On Previous Row
+        Total at the real rate, referencing the charge row."""
+        vat = _FakeRow(
+            charge_type="On Net Total", account_head="1406", rate=0,
+            tax_amount=183.70, set_by_item_tax_template=1, description="1406",
+        )
+        doc = _FakeDoc(taxes=[vat], items=[_FakeRow(item_tax_rate={"1406": 19.0})])
+        shipping = {
+            "charge_type": "Actual", "account_head": "5800",
+            "tax_amount": 25.0, "description": "Shipping / Versandkosten",
+            "category": "Valuation and Total",
+        }
+        with patch(
+            "procurement_ai.chain_builder.purchase_order._build_charge_rows",
+            return_value=[shipping],
+        ):
+            _finalize_charges(doc, {"shipping_cost": 25.0}, {"default_company": "X"})
+
+        # row 1 = shipping charge, row 2 = converted VAT
+        assert doc._taxes[0] is shipping
+        converted = doc._taxes[1]
+        assert converted["charge_type"] == "On Previous Row Total"
+        assert converted["rate"] == 19.0
+        assert converted["row_id"] == 1  # references the (last) charge row
+        assert converted["set_by_item_tax_template"] == 0
+        assert converted["account_head"] == "1406"
+        assert doc.saved is True
+
+    def test_only_largest_row_is_converted(self):
+        """With mixed 7%/19%, the row with the bigger tax amount is the one
+        converted (the Hauptleistung); the smaller stays On Net Total."""
+        row19 = _FakeRow(charge_type="On Net Total", account_head="1406", rate=0, tax_amount=183.70)
+        row7 = _FakeRow(charge_type="On Net Total", account_head="1571", rate=0, tax_amount=7.0)
+        items = [
+            _FakeRow(item_tax_rate={"1406": 19.0}),
+            _FakeRow(item_tax_rate={"1571": 7.0}),
+        ]
+        doc = _FakeDoc(taxes=[row19, row7], items=items)
+        shipping = {"charge_type": "Actual", "account_head": "5800", "tax_amount": 25.0}
+        with patch(
+            "procurement_ai.chain_builder.purchase_order._build_charge_rows",
+            return_value=[shipping],
+        ):
+            _finalize_charges(doc, {"shipping_cost": 25.0}, {"default_company": "X"})
+
+        converted = next(r for r in doc._taxes[1:] if r["account_head"] == "1406")
+        kept = next(r for r in doc._taxes[1:] if r["account_head"] == "1571")
+        assert converted["charge_type"] == "On Previous Row Total"
+        assert converted["rate"] == 19.0
+        assert kept["charge_type"] == "On Net Total"  # 7% row untouched
+
+    def test_main_vat_index_picks_largest(self):
+        rows = [
+            _FakeRow(charge_type="On Net Total", tax_amount=7.0),
+            _FakeRow(charge_type="On Net Total", tax_amount=183.70),
+            _FakeRow(charge_type="Actual", tax_amount=25.0),  # not a VAT row
+        ]
+        doc = _FakeDoc(taxes=rows, items=[])
+        assert _main_vat_index(doc) == 1
+
+    def test_rate_for_account_reads_item_tax_rate(self):
+        doc = _FakeDoc(
+            taxes=[],
+            items=[_FakeRow(item_tax_rate='{"1406 - Vorsteuer": 19.0}')],
+        )
+        assert _rate_for_account(doc, "1406 - Vorsteuer") == 19.0
+        assert _rate_for_account(doc, "9999 - Unknown") is None
 
 
 class TestGetDefaultExpenseAccount:

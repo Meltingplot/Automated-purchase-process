@@ -261,6 +261,53 @@ class TestBuildChain:
         assert result["purchase_order_matched"] is True
         assert result["purchase_order_match_method"] == "po_name_exact"
 
+    @patch("procurement_ai.chain_builder.retrospective.attach_source_to_chain")
+    @patch("procurement_ai.chain_builder.retrospective.create_purchase_invoice")
+    @patch("procurement_ai.chain_builder.retrospective.create_purchase_receipt")
+    @patch("procurement_ai.chain_builder.retrospective.build_item_links")
+    @patch("procurement_ai.chain_builder.retrospective.find_matching_purchase_invoice")
+    @patch("procurement_ai.chain_builder.retrospective.find_matching_purchase_receipt")
+    @patch("procurement_ai.chain_builder.retrospective.find_matching_purchase_order")
+    @patch("procurement_ai.chain_builder.retrospective.ensure_supplier")
+    def test_matched_po_feeds_index_keyed_links_downstream(
+        self, mock_supplier, mock_find_po, mock_find_pr, mock_find_pi,
+        mock_build_links, mock_create_pr, mock_create_pi, mock_attach,
+    ):
+        """A matched PO must hand index-keyed item links to the PR/PI builders
+        (via build_item_links), not the matcher's item_code-keyed item_links —
+        otherwise purchase_order_item / po_detail never link."""
+        mock_supplier.return_value = "ACME GmbH"
+        from procurement_ai.chain_builder.document_matcher import DocumentMatch
+        # Matcher returns item_code-keyed links (the value that must NOT be used)
+        mock_find_po.return_value = DocumentMatch(
+            found=True, doc_name="EXISTING-PO",
+            match_confidence=1.0, match_method="po_name_exact",
+            item_links={"BOLT-M8": {"name": "row-x", "item_code": "BOLT-M8"}},
+        )
+        mock_find_pr.return_value = DocumentMatch(found=False)
+        mock_find_pi.return_value = DocumentMatch(found=False)
+        # Index-keyed links produced for the matched PO's rows
+        index_keyed = {0: {"name": "po-row-1", "item_code": "BOLT-M8"}}
+        mock_build_links.return_value = index_keyed
+        mock_create_pr.return_value = "PR-001"
+        mock_create_pi.return_value = "PINV-001"
+        mock_attach.return_value = []
+
+        builder = RetrospectiveChainBuilder()
+        builder.build_chain(
+            EXTRACTED_DATA, "Invoice", "", SETTINGS, "JOB-001",
+        )
+
+        # build_item_links was called for the matched PO (not skipped)
+        assert any(
+            kw.get("matched_doc") == "EXISTING-PO"
+            and kw.get("matched_doctype") == "Purchase Order"
+            for _a, kw in mock_build_links.call_args_list
+        )
+        # The PR builder received the index-keyed links, not the matcher's
+        _a, pr_kwargs = mock_create_pr.call_args
+        assert pr_kwargs["po_item_links"] == index_keyed
+
 
 # ============================================================
 # Currency conversion (_convert_to_company_currency)

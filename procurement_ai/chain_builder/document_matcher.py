@@ -34,6 +34,47 @@ class DocumentMatch:
     # item_links: {extracted_item_index: {"name": row_name, "item_code": item_code}}
 
 
+# A PO can carry several Purchase Receipts / Purchase Invoices when it is
+# delivered or invoiced in partial shipments, each covering different items.
+# A linked PR/PI is only reused when its line items overlap the extracted
+# document by at least this Jaccard ratio; below it, the linked document is a
+# *different* partial delivery/invoice on the same PO and a new document must
+# be created instead of merging into the wrong one.
+_LINKED_DOC_MIN_OVERLAP = 0.7
+
+
+def _resolve_extracted_codes(
+    extracted_data: dict, settings: dict, supplier: str
+) -> set[str]:
+    """Resolve extracted line items to existing ERPNext item codes (no creation)."""
+    from .purchase_order import _try_resolve_item
+
+    codes: set[str] = set()
+    for item in extracted_data.get("items", []):
+        code = _try_resolve_item(item, settings, supplier)
+        if code:
+            codes.add(code)
+    return codes
+
+
+def _doc_item_codes(child_doctype: str, doc_name: str) -> set[str]:
+    """Return the set of item_codes on a document's item child table."""
+    rows = frappe.get_all(
+        child_doctype,
+        filters={"parent": doc_name},
+        fields=["item_code"],
+    )
+    return {row["item_code"] for row in rows if row.get("item_code")}
+
+
+def _item_overlap(extracted_codes: set[str], doc_codes: set[str]) -> float:
+    """Jaccard overlap between two item-code sets (0.0 when either is empty)."""
+    if not extracted_codes or not doc_codes:
+        return 0.0
+    union = extracted_codes | doc_codes
+    return len(extracted_codes & doc_codes) / len(union) if union else 0.0
+
+
 # ============================================================
 # Purchase Order matching
 # ============================================================
@@ -286,7 +327,9 @@ def find_matching_purchase_receipt(
     """
     # Priority 1: PR linked to matched PO
     if purchase_order:
-        match = _match_pr_by_purchase_order(purchase_order)
+        match = _match_pr_by_purchase_order(
+            purchase_order, extracted_data, settings, supplier
+        )
         if match.found:
             return match
 
@@ -298,27 +341,60 @@ def find_matching_purchase_receipt(
     return DocumentMatch(found=False)
 
 
-def _match_pr_by_purchase_order(purchase_order: str) -> DocumentMatch:
-    """Priority 1: Find PR linked to a specific PO."""
-    pr_items = frappe.get_all(
+def _match_pr_by_purchase_order(
+    purchase_order: str,
+    extracted_data: dict,
+    settings: dict,
+    supplier: str = "",
+) -> DocumentMatch:
+    """Priority 1: Find a PR on this PO whose items match the document.
+
+    A PO delivered in partial shipments carries several Purchase Receipts,
+    each for different items. Reuse a linked PR only when its line items
+    actually overlap the extracted document (Jaccard >= threshold); otherwise
+    this is a separate partial delivery and a new PR must be created against
+    the same PO — never merged into a sibling receipt.
+    """
+    pr_rows = frappe.get_all(
         "Purchase Receipt Item",
         filters={"purchase_order": purchase_order, "docstatus": ["!=", 2]},
         fields=["parent"],
-        limit=1,
     )
-    if not pr_items:
+    if not pr_rows:
         return DocumentMatch(found=False)
 
-    pr_name = pr_items[0]["parent"]
-    docstatus = frappe.db.get_value("Purchase Receipt", pr_name, "docstatus")
-    if docstatus == 2:
+    extracted_codes = _resolve_extracted_codes(extracted_data, settings, supplier)
+
+    best_name = None
+    best_overlap = 0.0
+    for pr_name in sorted({row["parent"] for row in pr_rows}):
+        if frappe.db.get_value("Purchase Receipt", pr_name, "docstatus") == 2:
+            continue
+        overlap = _item_overlap(
+            extracted_codes, _doc_item_codes("Purchase Receipt Item", pr_name)
+        )
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_name = pr_name
+
+    if not best_name or best_overlap < _LINKED_DOC_MIN_OVERLAP:
+        if best_name:
+            logger.info(
+                f"PR(s) linked to PO {purchase_order} skipped — best item "
+                f"overlap {best_overlap:.2f} < {_LINKED_DOC_MIN_OVERLAP} "
+                f"(separate partial delivery)"
+            )
         return DocumentMatch(found=False)
 
-    logger.info(f"PR matched via PO link: {pr_name} (PO: {purchase_order})")
-    item_links = _build_item_links_from_doc("Purchase Receipt", pr_name)
+    docstatus = frappe.db.get_value("Purchase Receipt", best_name, "docstatus")
+    logger.info(
+        f"PR matched via PO link: {best_name} (PO: {purchase_order}, "
+        f"item overlap {best_overlap:.2f})"
+    )
+    item_links = _build_item_links_from_doc("Purchase Receipt", best_name)
     return DocumentMatch(
         found=True,
-        doc_name=pr_name,
+        doc_name=best_name,
         match_confidence=0.95,
         match_method="pr_linked_to_po",
         is_submitted=docstatus == 1,
@@ -470,7 +546,9 @@ def find_matching_purchase_invoice(
 
     # Priority 2: PI linked to matched PO
     if purchase_order:
-        match = _match_pi_by_purchase_order(purchase_order)
+        match = _match_pi_by_purchase_order(
+            purchase_order, extracted_data, settings, supplier
+        )
         if match.found:
             return match
 
@@ -512,27 +590,61 @@ def _match_pi_by_bill_no(doc_number: str, supplier: str) -> DocumentMatch:
     )
 
 
-def _match_pi_by_purchase_order(purchase_order: str) -> DocumentMatch:
-    """Priority 2: Find PI linked to a specific PO."""
-    pi_items = frappe.get_all(
+def _match_pi_by_purchase_order(
+    purchase_order: str,
+    extracted_data: dict,
+    settings: dict,
+    supplier: str = "",
+) -> DocumentMatch:
+    """Priority 2: Find a PI on this PO whose items match the document.
+
+    A PO can be invoiced in several partial invoices, each for different
+    items (priority 1's bill_no already separates them when the invoice
+    number is extracted; this is the fallback when it is not). Reuse a linked
+    PI only when its line items overlap the extracted document (Jaccard >=
+    threshold); otherwise create a new PI against the same PO rather than
+    merging into a sibling invoice.
+    """
+    pi_rows = frappe.get_all(
         "Purchase Invoice Item",
         filters={"purchase_order": purchase_order, "docstatus": ["!=", 2]},
         fields=["parent"],
-        limit=1,
     )
-    if not pi_items:
+    if not pi_rows:
         return DocumentMatch(found=False)
 
-    pi_name = pi_items[0]["parent"]
-    docstatus = frappe.db.get_value("Purchase Invoice", pi_name, "docstatus")
-    if docstatus == 2:
+    extracted_codes = _resolve_extracted_codes(extracted_data, settings, supplier)
+
+    best_name = None
+    best_overlap = 0.0
+    for pi_name in sorted({row["parent"] for row in pi_rows}):
+        if frappe.db.get_value("Purchase Invoice", pi_name, "docstatus") == 2:
+            continue
+        overlap = _item_overlap(
+            extracted_codes, _doc_item_codes("Purchase Invoice Item", pi_name)
+        )
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_name = pi_name
+
+    if not best_name or best_overlap < _LINKED_DOC_MIN_OVERLAP:
+        if best_name:
+            logger.info(
+                f"PI(s) linked to PO {purchase_order} skipped — best item "
+                f"overlap {best_overlap:.2f} < {_LINKED_DOC_MIN_OVERLAP} "
+                f"(separate partial invoice)"
+            )
         return DocumentMatch(found=False)
 
-    logger.info(f"PI matched via PO link: {pi_name} (PO: {purchase_order})")
-    item_links = _build_item_links_from_doc("Purchase Invoice", pi_name)
+    docstatus = frappe.db.get_value("Purchase Invoice", best_name, "docstatus")
+    logger.info(
+        f"PI matched via PO link: {best_name} (PO: {purchase_order}, "
+        f"item overlap {best_overlap:.2f})"
+    )
+    item_links = _build_item_links_from_doc("Purchase Invoice", best_name)
     return DocumentMatch(
         found=True,
-        doc_name=pi_name,
+        doc_name=best_name,
         match_confidence=0.90,
         match_method="pi_linked_to_po",
         is_submitted=docstatus == 1,
