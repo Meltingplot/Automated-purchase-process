@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="procurement_ai",
-    version="0.1.0",
+    version="0.1.1",
     description="AI-powered procurement automation for ERPNext",
     author="Meltingplot GmbH",
     author_email="info@meltingplot.com",
