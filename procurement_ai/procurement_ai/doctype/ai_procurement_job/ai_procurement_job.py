@@ -122,7 +122,7 @@ class AIProcurementJob(Document):
 
         frappe.msgprint(f"Creating documents for {self.name}", alert=True)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def precreate_items(self):
         """Pre-create Items so the user can edit them before approving.
 
