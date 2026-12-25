@@ -54,7 +54,7 @@ def _apply_job_company(settings: dict, job) -> dict:
     return settings
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def process(source_type: str = "Auto-Detect", company: str | None = None):
     """
     API endpoint: Upload and queue a document for processing.
@@ -120,6 +120,7 @@ def process(source_type: str = "Auto-Detect", company: str | None = None):
             "procurement_ai.procurement_ai.api.ingest.run_extraction_pipeline",
             queue="long",
             timeout=600,
+            enqueue_after_commit=True,
             procurement_job_name=job.name,
         )
 

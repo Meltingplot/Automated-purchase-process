@@ -112,7 +112,7 @@ The chain builder uses "find before create" logic. For each document type, it fi
 | Priority | Method | Confidence | Description |
 |---|---|---|---|
 | 1 | `po_name_exact` | 1.00 | `order_reference` matches PO `name` exactly |
-| 2 | `po_confirmation_no` | 0.95 | `order_reference` matches PO `order_confirmation_no` |
+| 2 | `po_confirmation_no` | 0.95 | `order_reference` matches PO `order_confirmation_no` **and** the PO's items cover the extracted document (coverage ≥ 0.7) |
 | 3 | `items_supplier_date` | 0.70–0.90 | Supplier + item overlap (Jaccard >= 0.7) + date proximity (±90 days), boosted by amount match and date closeness |
 
 **Purchase Receipt matching** (`find_matching_purchase_receipt`):
@@ -122,7 +122,12 @@ The chain builder uses "find before create" logic. For each document type, it fi
 | 1 | `pr_linked_to_po` | 0.95 | A PR Item links to the matched PO **and** that PR's items overlap the document (Jaccard ≥ 0.7) |
 | 2 | `pr_items_supplier_date` | 0.65–0.85 | Supplier + item overlap + date proximity |
 
-> **Partial deliveries**: a PO delivered/invoiced in parts has several PRs/PIs, each covering different items. The PO-link matchers (`_match_pr_by_purchase_order` / `_match_pi_by_purchase_order`) scan **all** linked PRs/PIs and reuse one only when its line items overlap the extracted document by Jaccard ≥ 0.7 (`_LINKED_DOC_MIN_OVERLAP`); otherwise they return no match so a **new** PR/PI is created against the same shared PO. Without this gate, invoice 2 of a 3-invoice order got merged into invoice 1's receipt/invoice (wrong amounts).
+> **Multiple invoices per order (same Auftragsnummer, different items)** — the central edge case. An order delivered/invoiced in parts is captured **retrospectively as fully independent chains**: a separate PO + PR + PI per invoice, even though they share one supplier order number. Every matcher is therefore item-aware, so a later invoice is never merged into an earlier part:
+> - **PO** `po_confirmation_no` — the Auftragsnummer is stamped on every retrospective PO of that order, so it alone is ambiguous. It is gated by item **coverage** (≥ 0.7 of the extracted items present on the PO): a PO from a different part (disjoint items) is not reused → a new PO is created. (This is the automatic equivalent of the manual "append `-1` to the order id" workaround.)
+> - **PR/PI PO-link** (`_match_pr_by_purchase_order` / `_match_pi_by_purchase_order`) — scan **all** linked PRs/PIs and reuse one only when its items overlap the document (Jaccard ≥ 0.7).
+> - **PI amount+date** — gated by item overlap so an unrelated same-supplier invoice with a coincidentally similar total is not pulled in.
+>
+> All gates use `_LINKED_DOC_MIN_OVERLAP` (0.7) and return *no match* when no extracted item resolves to an existing code (identity unverifiable → create fresh rather than risk a wrong merge). Without these gates, invoice 2 of a multi-invoice order got merged into invoice 1's PO/PR/PI — surfacing as wrong amounts or ERPNext's "Rate must be same as Purchase Order".
 
 **Purchase Invoice matching** (`find_matching_purchase_invoice`):
 
