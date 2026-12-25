@@ -62,7 +62,8 @@ jobs:
 
   integration:
     name: Frappe Integration (v15)
-    runs-on: ubuntu-latest
+    # Pinned: wkhtmltopdf is no longer packaged in Ubuntu 26.04 (ubuntu-latest)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     services:
