@@ -24,7 +24,7 @@ class AIProcurementJob(Document):
                     update_modified=False,
                 )
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def process_document(self):
         """Trigger document processing via background job."""
         if self.status not in ("Pending", "Error", "Needs Review"):
@@ -43,12 +43,13 @@ class AIProcurementJob(Document):
             "procurement_ai.procurement_ai.api.ingest.run_extraction_pipeline",
             queue="long",
             timeout=600,
+            enqueue_after_commit=True,
             procurement_job_name=self.name,
         )
 
         frappe.msgprint(f"Processing started for {self.name}", alert=True)
 
-    @frappe.whitelist()
+    @frappe.whitelist(methods=["POST"])
     def approve_and_create(self, reviewed_data: str | None = None, item_mapping: str | None = None, stock_uom_mapping: str | None = None, supplier_mapping: str | None = None):
         """Approve reviewed data and trigger document chain creation.
 
@@ -115,6 +116,7 @@ class AIProcurementJob(Document):
             "procurement_ai.procurement_ai.api.ingest.run_chain_from_review",
             queue="long",
             timeout=600,
+            enqueue_after_commit=True,
             procurement_job_name=self.name,
         )
 
